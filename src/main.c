@@ -26,6 +26,8 @@
 #define XRAY_PID_FILE RUN_DIR "/xray.pid"
 #define PID_FILE RUN_DIR "/vpn-routerd.pid"
 #define XRAY_REDIR_PORT 12345
+#define RU_CIDRS_FILE ETC_DIR "/ru-cidrs.txt"
+#define IPSET_RU4 "ru4"
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -38,8 +40,10 @@ static void log_line(const char *level, const char *fmt, ...) {
     time_t now = time(NULL);
     struct tm tm_now;
     localtime_r(&now, &tm_now);
+
     char ts[64];
     strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+
     fprintf(stderr, "[%s] %s: ", ts, level);
     va_list args;
     va_start(args, fmt);
@@ -52,7 +56,6 @@ static bool ensure_dir(const char *path) {
     if (mkdir(path, 0755) == 0 || errno == EEXIST) {
         return true;
     }
-
     return false;
 }
 
@@ -62,32 +65,28 @@ static int run_cmd(const char *fmt, ...) {
     va_start(args, fmt);
     vsnprintf(cmd, sizeof(cmd), fmt, args);
     va_end(args);
-    int rc = system(cmd);
 
+    int rc = system(cmd);
     if (rc != 0) {
         log_line("ERROR", "command failed (%d): %s", rc, cmd);
     } else {
         log_line("INFO", "command ok: %s", cmd);
     }
-
     return rc;
 }
 
 static bool write_text_file(const char *path, const char *text) {
     FILE *f = fopen(path, "wb");
-
     if (!f) {
         log_line("ERROR", "cannot write file: %s", path);
         return false;
     }
-
     size_t len = strlen(text);
     if (fwrite(text, 1, len, f) != len) {
         fclose(f);
         log_line("ERROR", "cannot write content to: %s", path);
         return false;
     }
-    
     fclose(f);
     return true;
 }
@@ -110,7 +109,6 @@ static bool wait_for_iface(const char *ifname) {
     log_line("ERROR", "interface not found: %s", ifname);
     return false;
 }
-
 
 static bool write_hostapd_conf(const app_config_t *cfg) {
     char buf[2048];
@@ -136,6 +134,8 @@ static bool write_dnsmasq_conf(const app_config_t *cfg) {
     snprintf(buf, sizeof(buf),
              "interface=%s\n"
              "bind-interfaces\n"
+             "no-resolv\n"
+             "no-hosts\n"
              "user=root\n"
              "group=root\n"
              "dhcp-range=%s,%s,%s\n"
@@ -148,8 +148,60 @@ static bool write_dnsmasq_conf(const app_config_t *cfg) {
     return write_text_file(DNSMASQ_CONF, buf);
 }
 
+static bool json_escape(const char *in, char *out, size_t out_len) {
+    if (!in || !out || out_len == 0) {
+        return false;
+    }
+    size_t oi = 0;
+    for (size_t i = 0; in[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)in[i];
+        const char *rep = NULL;
+        char tmp[8];
+        if (c == '\"') {
+            rep = "\\\"";
+        } else if (c == '\\') {
+            rep = "\\\\";
+        } else if (c == '\b') {
+            rep = "\\b";
+        } else if (c == '\f') {
+            rep = "\\f";
+        } else if (c == '\n') {
+            rep = "\\n";
+        } else if (c == '\r') {
+            rep = "\\r";
+        } else if (c == '\t') {
+            rep = "\\t";
+        } else if (c < 0x20) {
+            snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c);
+            rep = tmp;
+        }
+
+        const char *to_write = rep ? rep : (const char[]){(char)c, '\0'};
+        size_t need = strlen(to_write);
+        if (oi + need + 1 > out_len) {
+            return false;
+        }
+        memcpy(out + oi, to_write, need);
+        oi += need;
+    }
+    out[oi] = '\0';
+    return true;
+}
+
 static bool write_xray_conf(const app_config_t *cfg) {
     char buf[8192];
+    char server[256], uuid[128], flow[128], sni[256], fp[64], pk[256], sid[128], spiderx[256];
+    if (!json_escape(cfg->vless_server, server, sizeof(server)) ||
+        !json_escape(cfg->vless_uuid, uuid, sizeof(uuid)) ||
+        !json_escape(cfg->vless_flow, flow, sizeof(flow)) ||
+        !json_escape(cfg->vless_sni, sni, sizeof(sni)) ||
+        !json_escape(cfg->vless_fingerprint, fp, sizeof(fp)) ||
+        !json_escape(cfg->vless_public_key, pk, sizeof(pk)) ||
+        !json_escape(cfg->vless_short_id, sid, sizeof(sid)) ||
+        !json_escape(cfg->vless_spider_x, spiderx, sizeof(spiderx))) {
+        log_line("ERROR", "xray config: cannot JSON-escape one of the strings (too long?)");
+        return false;
+    }
     bool omit_flow = (cfg->vless_flow[0] == '\0' || strcmp(cfg->vless_flow, "none") == 0);
     if (omit_flow) {
         snprintf(buf, sizeof(buf),
@@ -205,9 +257,8 @@ static bool write_xray_conf(const app_config_t *cfg) {
                  "    {\"tag\": \"direct\", \"protocol\": \"freedom\"},\n"
                  "    {\"tag\": \"block\", \"protocol\": \"blackhole\"}\n"
                  "  ]\n"
-                 "}\n",                 
-                 XRAY_REDIR_PORT, cfg->vless_server, cfg->vless_port, cfg->vless_uuid, cfg->vless_sni,
-                 cfg->vless_fingerprint, cfg->vless_public_key, cfg->vless_short_id, cfg->vless_spider_x);
+                 "}\n",
+                 XRAY_REDIR_PORT, server, cfg->vless_port, uuid, sni, fp, pk, sid, spiderx);
     } else {
         snprintf(buf, sizeof(buf),
                  "{\n"
@@ -264,33 +315,31 @@ static bool write_xray_conf(const app_config_t *cfg) {
                  "    {\"tag\": \"block\", \"protocol\": \"blackhole\"}\n"
                  "  ]\n"
                  "}\n",
-                 XRAY_REDIR_PORT, cfg->vless_server, cfg->vless_port, cfg->vless_uuid, cfg->vless_flow, cfg->vless_sni,
-                 cfg->vless_fingerprint, cfg->vless_public_key, cfg->vless_short_id, cfg->vless_spider_x);
+                 XRAY_REDIR_PORT, server, cfg->vless_port, uuid, flow, sni, fp, pk, sid, spiderx);
     }
-                 
     return write_text_file(XRAY_CONF, buf);
 }
 
 static int start_xray(const app_config_t *cfg) {
+    if (run_cmd("%s run -test -config %s", cfg->xray_binary, XRAY_CONF) != 0) {
+        log_line("ERROR", "xray config test failed, not starting");
+        return -1;
+    }
     return run_cmd("%s run -config %s > /var/log/xray-vless.log 2>&1 & echo $! > %s",
                    cfg->xray_binary, XRAY_CONF, XRAY_PID_FILE);
 }
 
 static void stop_xray(void) {
     FILE *f = fopen(XRAY_PID_FILE, "rb");
-    
     if (!f) {
         return;
     }
-    
     int pid = 0;
     fscanf(f, "%d", &pid);
     fclose(f);
-    
     if (pid > 0) {
         kill(pid, SIGTERM);
     }
-    
     unlink(XRAY_PID_FILE);
 }
 
@@ -333,6 +382,37 @@ static int setup_transparent_proxy(const app_config_t *cfg) {
     if (run_cmd("iptables -t nat -F XRAY") != 0) {
         return -1;
     }
+    if (access(RU_CIDRS_FILE, R_OK) == 0) {
+        bool ipset_ok = true;
+        if (run_cmd("command -v ipset >/dev/null 2>&1") != 0) {
+            ipset_ok = false;
+            log_line("WARN", "ipset not found; RU bypass disabled (install package 'ipset')");
+        }
+        if (ipset_ok && run_cmd("ipset create %s hash:net family inet -exist", IPSET_RU4) != 0) {
+            ipset_ok = false;
+        }
+        if (ipset_ok && run_cmd("ipset flush %s", IPSET_RU4) != 0) {
+            ipset_ok = false;
+        }
+        if (ipset_ok &&
+            run_cmd("sh -c 'while IFS= read -r cidr; do "
+                    "case \"$cidr\" in \"\"|\\#*) continue;; esac; "
+                    "ipset add %s \"$cidr\" -exist; "
+                    "done < %s'", IPSET_RU4, RU_CIDRS_FILE) != 0) {
+            ipset_ok = false;
+        }
+        if (ipset_ok && run_cmd("iptables -t nat -A XRAY -m set --match-set %s dst -j RETURN", IPSET_RU4) != 0) {
+            ipset_ok = false;
+        }
+        if (ipset_ok) {
+            log_line("INFO", "RU bypass enabled via ipset (%s)", RU_CIDRS_FILE);
+        } else {
+            log_line("WARN", "RU bypass setup failed; continuing without bypass");
+            run_cmd("ipset destroy %s 2>/dev/null || true", IPSET_RU4);
+        }
+    } else {
+        log_line("INFO", "RU bypass ipset disabled (no %s)", RU_CIDRS_FILE);
+    }
     if (run_cmd("iptables -t nat -A XRAY -d 0.0.0.0/8 -j RETURN") != 0) {
         return -1;
     }
@@ -363,10 +443,15 @@ static int setup_transparent_proxy(const app_config_t *cfg) {
     if (run_cmd("iptables -t nat -A PREROUTING -i %s -p tcp -j XRAY", cfg->wlan_iface) != 0) {
         return -1;
     }
-    if (run_cmd("iptables -A FORWARD -i %s -p udp --dport 443 -j REJECT", cfg->wlan_iface) != 0) {
-        return -1;
+    if (cfg->block_quic) {
+        if (run_cmd("iptables -D FORWARD -i %s -p udp --dport 443 -j REJECT 2>/dev/null || true", cfg->wlan_iface) != 0) {
+            return -1;
+        }
+        if (run_cmd("iptables -A FORWARD -i %s -p udp --dport 443 -j REJECT", cfg->wlan_iface) != 0) {
+            return -1;
+        }
+        log_line("INFO", "QUIC blocked for clients (udp/443)");
     }
-
     return 0;
 }
 
@@ -376,6 +461,7 @@ static void cleanup(const app_config_t *cfg) {
     run_cmd("iptables -D FORWARD -i %s -p udp --dport 443 -j REJECT 2>/dev/null || true", cfg->wlan_iface);
     run_cmd("iptables -t nat -F");
     run_cmd("iptables -F FORWARD");
+    run_cmd("ipset destroy %s 2>/dev/null || true", IPSET_RU4);
     run_cmd("pkill -TERM hostapd 2>/dev/null || true");
     run_cmd("pkill -TERM dnsmasq 2>/dev/null || true");
     stop_xray();
@@ -383,13 +469,11 @@ static void cleanup(const app_config_t *cfg) {
 
 static int write_pid(void) {
     FILE *f = fopen(PID_FILE, "wb");
-    
     if (!f) {
         return -1;
     }
     fprintf(f, "%d\n", getpid());
     fclose(f);
-    
     return 0;
 }
 
@@ -397,7 +481,6 @@ static void daemonize_if_needed(bool no_daemon) {
     if (no_daemon) {
         return;
     }
- 
     if (daemon(0, 0) != 0) {
         log_line("ERROR", "daemonize failed");
         exit(1);
@@ -430,7 +513,6 @@ int main(int argc, char **argv) {
         log_line("ERROR", "config error: %s", err);
         return 1;
     }
-
     if (!wait_for_iface(cfg.wlan_iface)) {
         return 1;
     }
@@ -449,36 +531,34 @@ int main(int argc, char **argv) {
         unlink(PID_FILE);
         return 1;
     }
-    
+
     if (setup_network(&cfg) != 0 || setup_transparent_proxy(&cfg) != 0) {
         log_line("ERROR", "network setup failed");
         cleanup(&cfg);
         unlink(PID_FILE);
         return 1;
     }
-    
+
     if (start_xray(&cfg) != 0) {
         log_line("ERROR", "failed to start xray");
         cleanup(&cfg);
         unlink(PID_FILE);
         return 1;
     }
-    
     if (run_cmd("hostapd -B %s", HOSTAPD_CONF) != 0 || run_cmd("dnsmasq -C %s", DNSMASQ_CONF) != 0) {
         log_line("ERROR", "failed to start hostapd or dnsmasq");
         cleanup(&cfg);
         unlink(PID_FILE);
         return 1;
     }
-    
+
     log_line("INFO", APP_NAME " started");
     while (g_running) {
         sleep(1);
     }
-    
+
     log_line("INFO", "stopping...");
     cleanup(&cfg);
     unlink(PID_FILE);
-    
     return 0;
 }
