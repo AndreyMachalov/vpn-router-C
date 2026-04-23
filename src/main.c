@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -89,6 +90,26 @@ static bool write_text_file(const char *path, const char *text) {
     fclose(f);
     return true;
 }
+
+static bool net_iface_exists(const char *ifname) { return if_nametoindex(ifname) != 0; }
+
+static bool wait_for_iface(const char *ifname) {
+    for (int i = 0; i < 90; i++) {
+        if (net_iface_exists(ifname)) {
+            if (i > 0) {
+                log_line("INFO", "interface %s appeared after %ds", ifname, i);
+            }
+            return true;
+        }
+        if ((i % 5) == 0) {
+            log_line("WARN", "waiting for interface %s (%ds)...", ifname, i);
+        }
+        sleep(1);
+    }
+    log_line("ERROR", "interface not found: %s", ifname);
+    return false;
+}
+
 
 static bool write_hostapd_conf(const app_config_t *cfg) {
     char buf[2048];
@@ -331,6 +352,10 @@ int main(int argc, char **argv) {
     char err[256] = {0};
     if (!load_config(config_path, &cfg, err, sizeof(err))) {
         log_line("ERROR", "config error: %s", err);
+        return 1;
+    }
+
+    if (!wait_for_iface(cfg.wlan_iface)) {
         return 1;
     }
 

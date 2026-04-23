@@ -23,7 +23,7 @@ install: $(TARGET)
 	install -d /usr/local/sbin
 	install -m 0755 $(TARGET) /usr/local/sbin/$(TARGET)
 	install -d /etc/vpn-router
-	install -m 0644 examples/config.example.json /etc/vpn-router/config.json
+	if [ ! -f /etc/vpn-router/config.json ]; then install -m 0644 examples/config.example.json /etc/vpn-router/config.json; fi
 	install -d /etc/systemd/system
 	install -m 0644 packaging/vpn-routerd.service /etc/systemd/system/vpn-routerd.service
 	systemctl daemon-reload
