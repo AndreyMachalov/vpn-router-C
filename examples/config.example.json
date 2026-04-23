@@ -1,0 +1,22 @@
+{
+  "wan_iface": "eth0",
+  "wlan_iface": "wlan0",
+  "ap_ssid": "RPI-VPN",
+  "ap_password": "StrongPass123",
+  "ap_channel": 6,
+  "ap_subnet_cidr": "10.88.0.0/24",
+  "ap_gateway_ip": "10.88.0.1",
+  "dhcp_range_start": "10.88.0.10",
+  "dhcp_range_end": "10.88.0.220",
+  "lease_time": "12h",
+  "xray_binary": "/usr/local/bin/xray",
+  "vless_server": "your-vless-server.com",
+  "vless_port": 443,
+  "vless_uuid": "00000000-0000-0000-0000-000000000000",
+  "vless_flow": "xtls-rprx-vision",
+  "vless_sni": "your-vless-server.com",
+  "vless_public_key": "YOUR_REALITY_PUBLIC_KEY",
+  "vless_short_id": "0123456789abcdef",
+  "vless_fingerprint": "chrome",
+  "vless_spider_x": "/"
+}
