@@ -114,6 +114,8 @@ static bool write_dnsmasq_conf(const app_config_t *cfg) {
     snprintf(buf, sizeof(buf),
              "interface=%s\n"
              "bind-interfaces\n"
+             "user=root\n"
+             "group=root\n"
              "dhcp-range=%s,%s,%s\n"
              "dhcp-option=3,%s\n"
              "dhcp-option=6,%s\n"
