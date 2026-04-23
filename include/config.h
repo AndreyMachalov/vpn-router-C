@@ -24,6 +24,7 @@ typedef struct {
     char vless_short_id[64];
     char vless_fingerprint[32];
     char vless_spider_x[128];
+    bool block_quic;
 } app_config_t;
 
 bool load_config(const char *path, app_config_t *cfg, char *err, int err_len);

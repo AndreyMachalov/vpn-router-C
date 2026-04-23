@@ -18,5 +18,6 @@
   "vless_public_key": "YOUR_REALITY_PUBLIC_KEY",
   "vless_short_id": "0123456789abcdef",
   "vless_fingerprint": "chrome",
-  "vless_spider_x": "/"
+  "vless_spider_x": "/",
+  "block_quic": 1
 }
