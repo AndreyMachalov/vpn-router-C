@@ -25,6 +25,7 @@
 #define XRAY_CONF ETC_DIR "/xray-vless.json"
 #define XRAY_PID_FILE RUN_DIR "/xray.pid"
 #define PID_FILE RUN_DIR "/vpn-routerd.pid"
+#define XRAY_REDIR_PORT 12345
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -156,6 +157,14 @@ static bool write_xray_conf(const app_config_t *cfg) {
                  "  \"log\": {\"loglevel\": \"warning\"},\n"
                  "  \"inbounds\": [\n"
                  "    {\n"
+                 "      \"tag\": \"redir-in\",\n"
+                 "      \"listen\": \"0.0.0.0\",\n"
+                 "      \"port\": %d,\n"
+                 "      \"protocol\": \"dokodemo-door\",\n"
+                 "      \"settings\": {\"network\": \"tcp\", \"followRedirect\": true},\n"
+                 "      \"sniffing\": {\"enabled\": true, \"destOverride\": [\"http\", \"tls\"]}\n"
+                 "    },\n"
+                 "    {\n"
                  "      \"tag\": \"socks-in\",\n"
                  "      \"listen\": \"127.0.0.1\",\n"
                  "      \"port\": 10808,\n"
@@ -196,14 +205,22 @@ static bool write_xray_conf(const app_config_t *cfg) {
                  "    {\"tag\": \"direct\", \"protocol\": \"freedom\"},\n"
                  "    {\"tag\": \"block\", \"protocol\": \"blackhole\"}\n"
                  "  ]\n"
-                 "}\n",
-                 cfg->vless_server, cfg->vless_port, cfg->vless_uuid, cfg->vless_sni,
+                 "}\n",                 
+                 XRAY_REDIR_PORT, cfg->vless_server, cfg->vless_port, cfg->vless_uuid, cfg->vless_sni,
                  cfg->vless_fingerprint, cfg->vless_public_key, cfg->vless_short_id, cfg->vless_spider_x);
     } else {
         snprintf(buf, sizeof(buf),
                  "{\n"
                  "  \"log\": {\"loglevel\": \"warning\"},\n"
                  "  \"inbounds\": [\n"
+                 "    {\n"
+                 "      \"tag\": \"redir-in\",\n"
+                 "      \"listen\": \"0.0.0.0\",\n"
+                 "      \"port\": %d,\n"
+                 "      \"protocol\": \"dokodemo-door\",\n"
+                 "      \"settings\": {\"network\": \"tcp\", \"followRedirect\": true},\n"
+                 "      \"sniffing\": {\"enabled\": true, \"destOverride\": [\"http\", \"tls\"]}\n"
+                 "    },\n"
                  "    {\n"
                  "      \"tag\": \"socks-in\",\n"
                  "      \"listen\": \"127.0.0.1\",\n"
@@ -247,7 +264,7 @@ static bool write_xray_conf(const app_config_t *cfg) {
                  "    {\"tag\": \"block\", \"protocol\": \"blackhole\"}\n"
                  "  ]\n"
                  "}\n",
-                 cfg->vless_server, cfg->vless_port, cfg->vless_uuid, cfg->vless_flow, cfg->vless_sni,
+                 XRAY_REDIR_PORT, cfg->vless_server, cfg->vless_port, cfg->vless_uuid, cfg->vless_flow, cfg->vless_sni,
                  cfg->vless_fingerprint, cfg->vless_public_key, cfg->vless_short_id, cfg->vless_spider_x);
     }
                  
@@ -309,50 +326,56 @@ static int setup_network(const app_config_t *cfg) {
     return 0;
 }
 
-static int setup_tproxy(const app_config_t *cfg) {
-    if (run_cmd("ip rule add fwmark 1 lookup 100") != 0) {
+static int setup_transparent_proxy(const app_config_t *cfg) {
+    if (run_cmd("iptables -t nat -N XRAY 2>/dev/null || true") != 0) {
         return -1;
     }
-    if (run_cmd("ip route add local 0.0.0.0/0 dev lo table 100") != 0) {
+    if (run_cmd("iptables -t nat -F XRAY") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -F") != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -d 0.0.0.0/8 -j RETURN") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -N XRAY 2>/dev/null || true") != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -d 10.0.0.0/8 -j RETURN") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -F XRAY") != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -d 127.0.0.0/8 -j RETURN") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -A XRAY -d 127.0.0.1/8 -j RETURN") != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -d 169.254.0.0/16 -j RETURN") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -A XRAY -d 224.0.0.0/4 -j RETURN") != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -d 172.16.0.0/12 -j RETURN") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -A XRAY -d 255.255.255.255/32 -j RETURN") != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -d 192.168.0.0/16 -j RETURN") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -A XRAY -p udp --dport 53 -j RETURN") != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -d 224.0.0.0/4 -j RETURN") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -A XRAY -p tcp -j TPROXY --on-port 10808 --tproxy-mark 1/1") != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -d 240.0.0.0/4 -j RETURN") != 0) {
         return -1;
     }
-    if (run_cmd("iptables -t mangle -A PREROUTING -i %s -j XRAY", cfg->wlan_iface) != 0) {
+    if (run_cmd("iptables -t nat -A XRAY -p tcp -j REDIRECT --to-ports %d", XRAY_REDIR_PORT) != 0) {
         return -1;
     }
+    if (run_cmd("iptables -t nat -A PREROUTING -i %s -p tcp -j XRAY", cfg->wlan_iface) != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -A FORWARD -i %s -p udp --dport 443 -j REJECT", cfg->wlan_iface) != 0) {
+        return -1;
+    }
+
     return 0;
 }
 
 static void cleanup(const app_config_t *cfg) {
-    run_cmd("iptables -t mangle -F XRAY 2>/dev/null || true");
-    run_cmd("iptables -t mangle -D PREROUTING -i %s -j XRAY 2>/dev/null || true", cfg->wlan_iface);
+    run_cmd("iptables -t nat -F XRAY 2>/dev/null || true");
+    run_cmd("iptables -t nat -D PREROUTING -i %s -p tcp -j XRAY 2>/dev/null || true", cfg->wlan_iface);
+    run_cmd("iptables -D FORWARD -i %s -p udp --dport 443 -j REJECT 2>/dev/null || true", cfg->wlan_iface);
     run_cmd("iptables -t nat -F");
     run_cmd("iptables -F FORWARD");
-    run_cmd("ip rule del fwmark 1 lookup 100 2>/dev/null || true");
-    run_cmd("ip route flush table 100 2>/dev/null || true");
     run_cmd("pkill -TERM hostapd 2>/dev/null || true");
     run_cmd("pkill -TERM dnsmasq 2>/dev/null || true");
     stop_xray();
@@ -427,7 +450,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     
-    if (setup_network(&cfg) != 0 || setup_tproxy(&cfg) != 0) {
+    if (setup_network(&cfg) != 0 || setup_transparent_proxy(&cfg) != 0) {
         log_line("ERROR", "network setup failed");
         cleanup(&cfg);
         unlink(PID_FILE);
