@@ -1,0 +1,382 @@
+#define _GNU_SOURCE
+
+#include "config.h"
+
+#include <errno.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define APP_NAME "vpn-routerd"
+#define DEFAULT_CONFIG "/etc/vpn-router/config.json"
+#define RUN_DIR "/var/run/vpn-router"
+#define ETC_DIR "/etc/vpn-router"
+#define HOSTAPD_CONF ETC_DIR "/hostapd.conf"
+#define DNSMASQ_CONF ETC_DIR "/dnsmasq.conf"
+#define XRAY_CONF ETC_DIR "/xray-vless.json"
+#define XRAY_PID_FILE RUN_DIR "/xray.pid"
+#define PID_FILE RUN_DIR "/vpn-routerd.pid"
+
+static volatile sig_atomic_t g_running = 1;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static void log_line(const char *level, const char *fmt, ...) {
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char ts[64];
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+    fprintf(stderr, "[%s] %s: ", ts, level);
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fprintf(stderr, "\n");
+}
+
+static bool ensure_dir(const char *path) {
+    if (mkdir(path, 0755) == 0 || errno == EEXIST) {
+        return true;
+    }
+
+    return false;
+}
+
+static int run_cmd(const char *fmt, ...) {
+    char cmd[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(cmd, sizeof(cmd), fmt, args);
+    va_end(args);
+    int rc = system(cmd);
+
+    if (rc != 0) {
+        log_line("ERROR", "command failed (%d): %s", rc, cmd);
+    } else {
+        log_line("INFO", "command ok: %s", cmd);
+    }
+
+    return rc;
+}
+
+static bool write_text_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+
+    if (!f) {
+        log_line("ERROR", "cannot write file: %s", path);
+        return false;
+    }
+
+    size_t len = strlen(text);
+    if (fwrite(text, 1, len, f) != len) {
+        fclose(f);
+        log_line("ERROR", "cannot write content to: %s", path);
+        return false;
+    }
+    
+    fclose(f);
+    return true;
+}
+
+static bool write_hostapd_conf(const app_config_t *cfg) {
+    char buf[2048];
+    snprintf(buf, sizeof(buf),
+             "interface=%s\n"
+             "driver=nl80211\n"
+             "ssid=%s\n"
+             "hw_mode=g\n"
+             "channel=%d\n"
+             "wmm_enabled=1\n"
+             "auth_algs=1\n"
+             "ignore_broadcast_ssid=0\n"
+             "wpa=2\n"
+             "wpa_key_mgmt=WPA-PSK\n"
+             "rsn_pairwise=CCMP\n"
+             "wpa_passphrase=%s\n",
+             cfg->wlan_iface, cfg->ap_ssid, cfg->ap_channel, cfg->ap_password);
+    return write_text_file(HOSTAPD_CONF, buf);
+}
+
+static bool write_dnsmasq_conf(const app_config_t *cfg) {
+    char buf[2048];
+    snprintf(buf, sizeof(buf),
+             "interface=%s\n"
+             "bind-interfaces\n"
+             "dhcp-range=%s,%s,%s\n"
+             "dhcp-option=3,%s\n"
+             "dhcp-option=6,%s\n"
+             "server=1.1.1.1\n"
+             "server=8.8.8.8\n",
+             cfg->wlan_iface, cfg->dhcp_range_start, cfg->dhcp_range_end, cfg->lease_time,
+             cfg->ap_gateway_ip, cfg->ap_gateway_ip);
+    return write_text_file(DNSMASQ_CONF, buf);
+}
+
+static bool write_xray_conf(const app_config_t *cfg) {
+    char buf[8192];
+    snprintf(buf, sizeof(buf),
+             "{\n"
+             "  \"log\": {\"loglevel\": \"warning\"},\n"
+             "  \"inbounds\": [\n"
+             "    {\n"
+             "      \"tag\": \"socks-in\",\n"
+             "      \"listen\": \"127.0.0.1\",\n"
+             "      \"port\": 10808,\n"
+             "      \"protocol\": \"socks\",\n"
+             "      \"settings\": {\"udp\": true}\n"
+             "    }\n"
+             "  ],\n"
+             "  \"outbounds\": [\n"
+             "    {\n"
+             "      \"tag\": \"vless-out\",\n"
+             "      \"protocol\": \"vless\",\n"
+             "      \"settings\": {\n"
+             "        \"vnext\": [\n"
+             "          {\n"
+             "            \"address\": \"%s\",\n"
+             "            \"port\": %d,\n"
+             "            \"users\": [\n"
+             "              {\n"
+             "                \"id\": \"%s\",\n"
+             "                \"encryption\": \"none\",\n"
+             "                \"flow\": \"%s\"\n"
+             "              }\n"
+             "            ]\n"
+             "          }\n"
+             "        ]\n"
+             "      },\n"
+             "      \"streamSettings\": {\n"
+             "        \"network\": \"tcp\",\n"
+             "        \"security\": \"reality\",\n"
+             "        \"realitySettings\": {\n"
+             "          \"serverName\": \"%s\",\n"
+             "          \"fingerprint\": \"%s\",\n"
+             "          \"publicKey\": \"%s\",\n"
+             "          \"shortId\": \"%s\",\n"
+             "          \"spiderX\": \"%s\"\n"
+             "        }\n"
+             "      }\n"
+             "    },\n"
+             "    {\"tag\": \"direct\", \"protocol\": \"freedom\"},\n"
+             "    {\"tag\": \"block\", \"protocol\": \"blackhole\"}\n"
+             "  ]\n"
+             "}\n",
+             cfg->vless_server, cfg->vless_port, cfg->vless_uuid, cfg->vless_flow, cfg->vless_sni,
+             cfg->vless_fingerprint, cfg->vless_public_key, cfg->vless_short_id, cfg->vless_spider_x);
+    return write_text_file(XRAY_CONF, buf);
+}
+
+static int start_xray(const app_config_t *cfg) {
+    return run_cmd("%s run -config %s > /var/log/xray-vless.log 2>&1 & echo $! > %s",
+                   cfg->xray_binary, XRAY_CONF, XRAY_PID_FILE);
+}
+
+static void stop_xray(void) {
+    FILE *f = fopen(XRAY_PID_FILE, "rb");
+    
+    if (!f) {
+        return;
+    }
+    
+    int pid = 0;
+    fscanf(f, "%d", &pid);
+    fclose(f);
+    
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+    }
+    
+    unlink(XRAY_PID_FILE);
+}
+
+static int setup_network(const app_config_t *cfg) {
+    if (run_cmd("ip link set %s up", cfg->wlan_iface) != 0) {
+        return -1;
+    }
+    if (run_cmd("ip addr flush dev %s", cfg->wlan_iface) != 0) {
+        return -1;
+    }
+    if (run_cmd("ip addr add %s/24 dev %s", cfg->ap_gateway_ip, cfg->wlan_iface) != 0) {
+        return -1;
+    }
+    if (run_cmd("sysctl -w net.ipv4.ip_forward=1") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t nat -F") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -F FORWARD") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t nat -A POSTROUTING -o %s -j MASQUERADE", cfg->wan_iface) != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -A FORWARD -i %s -o %s -j ACCEPT", cfg->wlan_iface, cfg->wan_iface) != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -A FORWARD -i %s -o %s -m state --state ESTABLISHED,RELATED -j ACCEPT",
+                cfg->wan_iface, cfg->wlan_iface) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int setup_tproxy(const app_config_t *cfg) {
+    if (run_cmd("ip rule add fwmark 1 lookup 100") != 0) {
+        return -1;
+    }
+    if (run_cmd("ip route add local 0.0.0.0/0 dev lo table 100") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -F") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -N XRAY 2>/dev/null || true") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -F XRAY") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -A XRAY -d 127.0.0.1/8 -j RETURN") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -A XRAY -d 224.0.0.0/4 -j RETURN") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -A XRAY -d 255.255.255.255/32 -j RETURN") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -A XRAY -p udp --dport 53 -j RETURN") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -A XRAY -p tcp -j TPROXY --on-port 10808 --tproxy-mark 1/1") != 0) {
+        return -1;
+    }
+    if (run_cmd("iptables -t mangle -A PREROUTING -i %s -j XRAY", cfg->wlan_iface) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void cleanup(const app_config_t *cfg) {
+    (void)cfg;
+    run_cmd("iptables -t mangle -F XRAY 2>/dev/null || true");
+    run_cmd("iptables -t mangle -D PREROUTING -i %s -j XRAY 2>/dev/null || true", cfg->wlan_iface);
+    run_cmd("iptables -t nat -F");
+    run_cmd("iptables -F FORWARD");
+    run_cmd("ip rule del fwmark 1 lookup 100 2>/dev/null || true");
+    run_cmd("ip route flush table 100 2>/dev/null || true");
+    run_cmd("pkill -TERM hostapd 2>/dev/null || true");
+    run_cmd("pkill -TERM dnsmasq 2>/dev/null || true");
+    stop_xray();
+}
+
+static int write_pid(void) {
+    FILE *f = fopen(PID_FILE, "wb");
+    
+    if (!f) {
+        return -1;
+    }
+    fprintf(f, "%d\n", getpid());
+    fclose(f);
+    
+    return 0;
+}
+
+static void daemonize_if_needed(bool no_daemon) {
+    if (no_daemon) {
+        return;
+    }
+ 
+    if (daemon(0, 0) != 0) {
+        log_line("ERROR", "daemonize failed");
+        exit(1);
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *config_path = DEFAULT_CONFIG;
+    bool no_daemon = false;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--config") == 0 && (i + 1) < argc) {
+            config_path = argv[++i];
+        } else if (strcmp(argv[i], "--no-daemon") == 0) {
+            no_daemon = true;
+        } else {
+            fprintf(stderr, "Usage: %s [--config PATH] [--no-daemon]\n", argv[0]);
+            return 1;
+        }
+    }
+
+    if (!ensure_dir(ETC_DIR) || !ensure_dir(RUN_DIR)) {
+        log_line("ERROR", "failed to create runtime dirs");
+        return 1;
+    }
+
+    app_config_t cfg;
+    char err[256] = {0};
+    if (!load_config(config_path, &cfg, err, sizeof(err))) {
+        log_line("ERROR", "config error: %s", err);
+        return 1;
+    }
+
+    daemonize_if_needed(no_daemon);
+    if (write_pid() != 0) {
+        log_line("ERROR", "cannot write pid file");
+        return 1;
+    }
+
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+
+    if (!write_hostapd_conf(&cfg) || !write_dnsmasq_conf(&cfg) || !write_xray_conf(&cfg)) {
+        log_line("ERROR", "failed to write generated configs");
+        unlink(PID_FILE);
+        return 1;
+    }
+    
+    if (setup_network(&cfg) != 0 || setup_tproxy(&cfg) != 0) {
+        log_line("ERROR", "network setup failed");
+        cleanup(&cfg);
+        unlink(PID_FILE);
+        return 1;
+    }
+    
+    if (start_xray(&cfg) != 0) {
+        log_line("ERROR", "failed to start xray");
+        cleanup(&cfg);
+        unlink(PID_FILE);
+        return 1;
+    }
+    
+    if (run_cmd("hostapd -B %s", HOSTAPD_CONF) != 0 || run_cmd("dnsmasq -C %s", DNSMASQ_CONF) != 0) {
+        log_line("ERROR", "failed to start hostapd or dnsmasq");
+        cleanup(&cfg);
+        unlink(PID_FILE);
+        return 1;
+    }
+    
+    log_line("INFO", APP_NAME " started");
+    while (g_running) {
+        sleep(1);
+    }
+    
+    log_line("INFO", "stopping...");
+    cleanup(&cfg);
+    unlink(PID_FILE);
+    
+    return 0;
+}
