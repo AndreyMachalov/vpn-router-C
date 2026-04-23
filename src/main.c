@@ -271,7 +271,6 @@ static int setup_tproxy(const app_config_t *cfg) {
 }
 
 static void cleanup(const app_config_t *cfg) {
-    (void)cfg;
     run_cmd("iptables -t mangle -F XRAY 2>/dev/null || true");
     run_cmd("iptables -t mangle -D PREROUTING -i %s -j XRAY 2>/dev/null || true", cfg->wlan_iface);
     run_cmd("iptables -t nat -F");
