@@ -1,0 +1,17 @@
+[Unit]
+Description=Raspberry Pi VPN Wi-Fi Router Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/vpn-routerd --config /etc/vpn-router/config.json --no-daemon
+Restart=always
+RestartSec=3
+User=root
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
