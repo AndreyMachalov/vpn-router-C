@@ -15,6 +15,13 @@ sudo apt install -y build-essential hostapd dnsmasq iptables iproute2
 
 Установите `xray` (бинарь должен быть в `/usr/local/bin/xray`, либо укажите путь в JSON).
 
+### Установка xray
+```bash
+curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/install-xray.sh
+sudo bash /tmp/install-xray.sh install
+/usr/local/bin/xray version
+```
+
 ## 2) Сборка
 
 ```bash
